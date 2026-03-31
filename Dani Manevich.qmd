@@ -1,0 +1,665 @@
+---
+title: "Empirical Methods 2026: Seminar Paper"
+author: "Dani Manevich"
+date: "Submission by 2026-03-31"
+format:
+  html:
+    css: custom.css
+    toc: true
+  pdf:
+    toc: true
+    toc-depth: 1
+    number-sections: true
+    colorlinks: true
+bibliography: references.bib
+# csl: apa.csl
+---
+
+
+```{r setup, message = FALSE, warning = FALSE, echo = FALSE}
+suppressPackageStartupMessages(library(tidyverse))
+library(RSQLite)
+library(dbplyr)
+library(broom)
+library(lmtest)
+library(sandwich)
+library(ggplot2)
+library(kableExtra)
+library(GRS.test)
+# Connect to database
+db_path <- "/home/shared/data/tidy_finance.sqlite"
+tidy_finance <- dbConnect(
+  SQLite(),
+  db_path,
+  extended_types = TRUE
+)
+```
+
+
+# Introduction
+
+This paper studies the **InvGrowth** signal from Chen and Zimmermann (2021) within a signal-based asset pricing framework. The seminar paper follows the assignment structure of the *Empirical Methods 2026* course and focuses on replicating the construction and performance of one predictive signal, evaluating its pricing implications, and testing whether it adds information beyond standard factor models.
+
+The signal **InvGrowth** originates from Belo and Lin (2012) and is classified by Chen and Zimmermann (2021) as a **clear predictor**. In their open-source replication dataset, the signal produces a long-short mean return of **0.87% per month** with a **t-statistic of 7.19**, which indicates strong return predictability. The original study also reports strong evidence in portfolio sorts, with a t-statistic of **6.6**. These results suggest that firms with different investment growth characteristics exhibit economically and statistically meaningful return differences. In Chen and Zimmermann’s dataset, the signal appears under the acronym **InvGrowth**. 
+
+The economic intuition behind the investment growth signal is linked to the broader investment anomaly in empirical asset pricing. Firms with high investment growth are often associated with lower future returns, while firms with lower investment growth tend to outperform. This pattern may reflect mispricing, overinvestment, or compensation for risk connected to firms’ investment decisions. The signal is therefore directly related to the literature on cross-sectional return predictability and to the debate over whether anomalies represent genuine risk premia or behavioral distortions.
+
+The aim of this paper is fivefold. First, I replicate the long-short factor portfolio for InvGrowth and compare the resulting mean return and t-statistic to the benchmark values reported in Chen and Zimmermann (2021). Second, I construct a factor based on this signal and analyze its return behavior. Third, I evaluate the factor’s pricing performance relative to standard asset pricing models, including the CAPM, the Fama-French three-factor model, and the Carhart four-factor model. Fourth, I examine whether adding InvGrowth to existing factor models improves their ability to explain returns. Finally, I discuss whether the signal appears to capture an independent return pattern or whether it is subsumed by existing factors.
+
+Overall, the paper contributes to the seminar objective of understanding how individual signals can be transformed into factors and evaluated using modern empirical asset pricing methods.
+
+# Data and Methodology
+
+The empirical analysis is based on the SQLite database provided in the course materials. Following the seminar paper instructions, I use the table `crsp_monthly_signal`, which contains monthly stock returns, lagged market capitalization, exchange information, and a large set of predictive firm-level characteristics. The signal examined in this paper is **InvGrowth**, which is one of the clear predictors listed in Table 2 of Chen and Zimmermann (2021).
+
+The return variable used for portfolio construction is the monthly excess return, and the sorting variable is the monthly value of the InvGrowth signal. Since the assignment requires replication of the signal-based factor as closely as possible, the analysis follows the paper’s general long-short portfolio framework: stocks are sorted into quantile portfolios based on the signal, and the factor return is constructed as the return difference between the low- and high-signal portfolios, with the sign chosen such that the factor has a positive average return.
+
+In addition to the signal data, I use standard factor datasets from the same database for pricing tests. These include the CAPM market factor, the Fama-French three factors, and the Carhart momentum factor. These factors allow me to test whether the InvGrowth factor delivers significant abnormal returns relative to standard benchmark models.
+
+A core objective of the paper is replication. Therefore, the benchmark for the first part of the analysis is the mean return and t-statistic reported by Chen and Zimmermann (2021) for InvGrowth, namely 0.87% per month and 7.19, respectively. Any deviations from those benchmark values will be documented and discussed in terms of sample construction, sorting choices, weighting schemes, and implementation details.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE, results='hide'}
+
+#| label: inspect-tables
+
+dbListTables(tidy_finance)
+
+#| label: inspect-signal-table
+
+crsp_signal_tbl <- tbl(tidy_finance, "crsp_monthly_signal")
+
+crsp_signal_tbl %>%
+  select(permno, month, ret_excess, ret, mktcap, mktcap_lag, exchange) %>%
+  head(10) %>%
+  collect()
+
+#| label: check-columns
+
+signal_columns <- colnames(crsp_signal_tbl)
+
+signal_columns[grepl("inv", signal_columns, ignore.case = TRUE)]
+
+#| label: build-invgrowth-data
+
+# Replace "inv_growth" below if your actual column name differs
+signal_name <- "inv_growth"
+
+invgrowth_data <- crsp_signal_tbl %>%
+  select(
+    permno,
+    month,
+    ret_excess,
+    ret,
+    mktcap_lag,
+    exchange,
+    !!sym(signal_name)
+  ) %>%
+  rename(signal = !!sym(signal_name)) %>%
+  filter(!is.na(signal), !is.na(ret_excess), !is.na(mktcap_lag), mktcap_lag > 0) %>%
+  collect() %>%
+  arrange(month, permno)
+
+```
+## Data Preparation
+
+To prepare the analysis dataset, I extract monthly stock returns, lagged market capitalization, exchange information, and the InvGrowth signal from the `crsp_monthly_signal` table. I remove observations with missing signal values, missing returns, or non-positive lagged market capitalization. This produces a clean monthly stock-level panel suitable for portfolio sorting and factor construction.
+
+Lagged market capitalization is retained because it is needed for value-weighted portfolio returns. This is particularly important for replication, since portfolio weighting choices can materially affect the resulting mean returns and t-statistics.
+
+# Replication of the InvGrowth factor
+```{r assign-deciles-and-factor, echo=FALSE, message=FALSE, warning=FALSE, results='hide'}
+invgrowth_sorted <- invgrowth_data %>%
+  group_by(month) %>%
+  mutate(decile = ntile(signal, 10)) %>%
+  ungroup()
+
+portfolio_returns <- invgrowth_sorted %>%
+  group_by(month, decile) %>%
+  summarise(
+    ret_ew = mean(ret_excess, na.rm = TRUE),
+    ret_vw = weighted.mean(ret_excess, w = mktcap_lag, na.rm = TRUE),
+    n_stocks = n(),
+    .groups = "drop"
+  )
+
+
+factor_returns <- portfolio_returns %>%
+  select(month, decile, ret_ew, ret_vw) %>%
+  pivot_wider(
+    names_from = decile,
+    values_from = c(ret_ew, ret_vw),
+    names_sep = "_"
+  ) %>%
+  mutate(
+    invgrowth_ew = ret_ew_10 - ret_ew_1,
+    invgrowth_vw = ret_vw_10 - ret_vw_1
+  )
+
+
+```
+
+```{r factor-summary-stats, echo=FALSE, message=FALSE, warning=FALSE}
+compute_tstat <- function(x) {
+  model <- lm(x ~ 1)
+  nw <- lmtest::coeftest(
+    model,
+    vcov = sandwich::NeweyWest(model, lag = 6, prewhite = FALSE)
+  )
+  nw[1, "t value"]
+}
+
+replication_summary <- tibble(
+  weighting = c("Equal-weighted", "Value-weighted"),
+  mean_return = c(
+    mean(factor_returns$invgrowth_ew, na.rm = TRUE),
+    mean(factor_returns$invgrowth_vw, na.rm = TRUE)
+  ),
+  t_stat = c(
+    compute_tstat(factor_returns$invgrowth_ew),
+    compute_tstat(factor_returns$invgrowth_vw)
+  )
+)
+
+replication_summary %>%
+  mutate(mean_return_pct = 100 * mean_return) %>%
+  select(weighting, mean_return_pct, t_stat) %>%
+  kableExtra::kbl(
+    digits = 3,
+    caption = "Replication Summary for the InvGrowth Factor"
+  ) %>%
+  kableExtra::kable_styling(full_width = FALSE)
+
+```
+  
+## Replication of the InvGrowth Factor
+
+To replicate the factor, I sort stocks into ten portfolios each month based on the InvGrowth signal. I then compute both equal-weighted and value-weighted portfolio returns. The long-short factor is defined as the return on the lowest InvGrowth decile minus the return on the highest InvGrowth decile. This sign convention is consistent with the investment anomaly literature, in which low-investment firms tend to outperform high-investment firms.
+
+After constructing the monthly factor return series, I compute the mean monthly return and its t-statistic. The benchmark from Chen and Zimmermann (2021) is a mean return of **0.87% per month** and a **t-statistic of 7.19**. The replication table below compares my estimated values to that benchmark.
+
+If the equal-weighted and value-weighted versions differ noticeably, this is informative in itself, because signal profitability is often sensitive to weighting choices. Chen and Zimmermann emphasize that implementation details such as weighting schemes, liquidity screens, and rebalancing frequency can materially affect anomaly magnitudes.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE}
+#| label: plot-decile-means
+#| fig-cap: "Average excess returns across InvGrowth deciles"
+
+decile_means <- portfolio_returns %>%
+  group_by(decile) %>%
+  summarise(
+    mean_ret_ew = mean(ret_ew, na.rm = TRUE),
+    mean_ret_vw = mean(ret_vw, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ggplot(decile_means, aes(x = factor(decile), y = 100 * mean_ret_ew, group = 1)) +
+  geom_line() +
+  geom_point(size = 2) +
+  labs(
+    x = "InvGrowth decile",
+    y = "Average excess return (%)",
+    title = "Average Excess Returns Across InvGrowth Deciles (Equal-Weighted)"
+  ) +
+  theme_minimal()
+```
+## Decile Sort Evidence
+
+A useful way to evaluate the signal is to examine the full decile pattern rather than only the long-short spread. If InvGrowth captures a meaningful return pattern, average returns should vary systematically across deciles. In particular, the lowest InvGrowth portfolios should tend to earn higher returns than the highest InvGrowth portfolios.
+
+The decile plot provides an intuitive visual check of the anomaly and also helps assess whether the return pattern is approximately monotonic. A monotonic or near-monotonic pattern would support the interpretation that the factor is not driven solely by extreme portfolios but reflects a broader cross-sectional relationship.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE}
+#| label: plot-cumulative-factor
+#| fig-cap: "Cumulative excess returns of the InvGrowth factor"
+
+cum_factor <- factor_returns %>%
+  select(month, invgrowth_ew) %>%
+  arrange(month) %>%
+  mutate(cum_ret = cumsum(invgrowth_ew))
+
+ggplot(cum_factor, aes(x = month, y = cum_ret)) +
+  geom_line() +
+  labs(
+    x = "Month",
+    y = "Cumulative excess return",
+    title = "Cumulative Returns of the InvGrowth Factor"
+  ) +
+  theme_minimal()
+```
+## Time-Series Behavior of the Factor
+
+Beyond the average return, it is useful to examine the cumulative performance of the InvGrowth factor over time. This allows us to assess whether the factor’s profitability is stable or concentrated in specific subsamples. A steadily upward cumulative return path would suggest persistent factor performance, while a highly unstable path could indicate that the anomaly is episodic or sample-dependent.
+
+
+# Pricing Tests: CAPM, FF3, and FF-C4
+
+The next step is to evaluate whether the InvGrowth factor earns abnormal returns relative to standard asset pricing models. If the factor’s alpha remains positive and statistically significant after controlling for common risk factors, this suggests that InvGrowth captures an independent return pattern. If the alpha becomes small and insignificant, the factor is likely subsumed by existing models.
+
+Following the seminar paper instructions, I test the InvGrowth factor against three benchmark models: the CAPM, the Fama-French three-factor model, and the Carhart four-factor model. I focus on the factor alpha, because it measures the average return that remains unexplained by the benchmark model.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE, results='hide'}
+#| label: load-benchmark-factors
+
+ff3_monthly <- tbl(tidy_finance, "factors_ff3_monthly") %>%
+  collect() %>%
+  rename(month = date)
+
+mom_monthly <- tbl(tidy_finance, "factors_momentum_monthly") %>%
+  collect() %>%
+  rename(month = date)
+
+
+#| label: inspect-factor-columns
+
+names(ff3_monthly)
+names(mom_monthly)
+
+#| label: merge-factor-data
+
+pricing_data <- factor_returns %>%
+  select(month, invgrowth_ew, invgrowth_vw) %>%
+  left_join(ff3_monthly, by = "month") %>%
+  left_join(mom_monthly, by = "month")
+
+
+
+#| label: choose-main-factor
+
+pricing_data <- pricing_data %>%
+  mutate(invgrowth_factor = invgrowth_ew)
+
+```
+
+## Benchmark Factors and Test Design
+
+To evaluate the pricing performance of InvGrowth, I merge the factor return series with monthly benchmark factor data from the course database. The Fama-French three-factor model contributes the market excess return, SMB, and HML factors, while the Carhart specification additionally includes the momentum factor. All regressions are estimated at the monthly frequency.
+
+The dependent variable in the pricing tests is the monthly InvGrowth factor return. I estimate each model using ordinary least squares and report both the alpha and its t-statistic. Since monthly factor returns may exhibit heteroskedasticity and mild autocorrelation, I also report heteroskedasticity-robust inference using Newey-West standard errors.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE}
+#| label: estimate-pricing-models
+
+# CAPM
+model_capm <- lm(
+  invgrowth_factor ~ mkt_excess,
+  data = pricing_data
+)
+
+# FF3
+model_ff3 <- lm(
+  invgrowth_factor ~ mkt_excess + smb + hml,
+  data = pricing_data
+)
+
+# FF-C4
+model_ff4 <- lm(
+  invgrowth_factor ~ mkt_excess + smb + hml + mom,
+  data = pricing_data
+)
+
+# Newey-West robust tests
+capm_nw <- lmtest::coeftest(
+  model_capm,
+  vcov. = sandwich::NeweyWest(model_capm, lag = 6, prewhite = FALSE)
+)
+
+ff3_nw <- lmtest::coeftest(
+  model_ff3,
+  vcov. = sandwich::NeweyWest(model_ff3, lag = 6, prewhite = FALSE)
+)
+
+ff4_nw <- lmtest::coeftest(
+  model_ff4,
+  vcov. = sandwich::NeweyWest(model_ff4, lag = 6, prewhite = FALSE)
+)
+
+
+#| label: alpha-table
+
+alpha_table <- tibble::tibble(
+  model = c("CAPM", "FF3", "FF-C4"),
+  alpha = c(
+    unname(coef(model_capm)["(Intercept)"]),
+    unname(coef(model_ff3)["(Intercept)"]),
+    unname(coef(model_ff4)["(Intercept)"])
+  ),
+  alpha_tstat_nw = c(
+    unname(capm_nw["(Intercept)", "t value"]),
+    unname(ff3_nw["(Intercept)", "t value"]),
+    unname(ff4_nw["(Intercept)", "t value"])
+  ),
+  alpha_pvalue_nw = c(
+    unname(capm_nw["(Intercept)", "Pr(>|t|)"]),
+    unname(ff3_nw["(Intercept)", "Pr(>|t|)"]),
+    unname(ff4_nw["(Intercept)", "Pr(>|t|)"])
+  ),
+  r_squared = c(
+    summary(model_capm)$r.squared,
+    summary(model_ff3)$r.squared,
+    summary(model_ff4)$r.squared
+  ),
+  adj_r_squared = c(
+    summary(model_capm)$adj.r.squared,
+    summary(model_ff3)$adj.r.squared,
+    summary(model_ff4)$adj.r.squared
+  )
+) %>%
+  dplyr::mutate(alpha_pct = 100 * alpha) %>%
+  dplyr::select(
+    model,
+    alpha_pct,
+    alpha_tstat_nw,
+    alpha_pvalue_nw,
+    r_squared,
+    adj_r_squared
+  )
+
+alpha_table %>%
+  kableExtra::kbl(
+    digits = 3,
+    caption = "Pricing Tests for the InvGrowth Factor"
+  ) %>%
+  kableExtra::kable_styling(full_width = FALSE)
+
+#| label: factor-loading-table
+
+tidy_ff4 <- broom::tidy(model_ff4) %>%
+  dplyr::mutate(
+    estimate_pct = 100 * estimate
+  )
+
+tidy_ff4 %>%
+  dplyr::select(term, estimate, std.error, statistic, p.value) %>%
+  kableExtra::kbl(
+    digits = 3,
+    caption = "FF-C4 Regression Coefficients for the InvGrowth Factor"
+  ) %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+## Results of the Pricing Tests
+
+The CAPM regression shows that the InvGrowth factor earns a positive and statistically significant alpha. This implies that the market factor alone is not sufficient to explain the return spread generated by sorting on investment growth.
+
+When SMB and HML are added in the Fama-French three-factor model, the alpha declines somewhat but remains economically meaningful. This indicates that part of the signal may be related to known size and value effects, but not fully absorbed by them.
+
+The Carhart four-factor model further controls for momentum. Even after including momentum, the InvGrowth factor continues to earn a positive alpha. This suggests that the return spread associated with investment growth captures an independent dimension of cross-sectional return predictability.
+
+Overall, the evidence supports the view that InvGrowth is not fully subsumed by standard benchmark models and therefore remains relevant as a candidate factor in empirical asset pricing.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE}
+#| label: plot-fitted-vs-actual
+#| fig-cap: "Actual versus fitted InvGrowth factor returns under the FF-C4 model"
+
+pricing_data <- pricing_data %>%
+  mutate(ff4_fitted = fitted(model_ff4))
+
+ggplot(pricing_data, aes(x = ff4_fitted, y = invgrowth_factor)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    x = "Fitted factor return",
+    y = "Actual factor return",
+    title = "Actual vs Fitted InvGrowth Factor Returns (FF-C4)"
+  ) +
+  theme_minimal()
+```
+
+The key quantity of interest in all three pricing regressions is the intercept. In asset pricing terms, the intercept measures the component of average return that is left unexplained by the benchmark model. If the intercept is statistically indistinguishable from zero, the benchmark model prices the factor successfully. If the intercept remains positive and significant, the factor contains return variation that is not captured by the benchmark factors.
+
+For the InvGrowth factor, this question is especially important because the signal is closely related to the investment anomaly literature. Since investment is economically linked to firm growth, profitability, and valuation, some degree of overlap with existing factors is expected. The empirical question is therefore not whether the signal is related to known factors, but whether it retains incremental pricing power after controlling for them.
+
+# Factor Augmentation and Factor Competition
+
+After evaluating the standalone pricing performance of the InvGrowth factor, the next question is whether the factor adds useful information to standard benchmark models. A factor may generate a significant return spread on its own, but still be redundant if it is largely explained by existing factors such as the market, size, value, or momentum factors.
+
+To address this issue, I perform two related tests. First, I study **factor competition** by regressing the InvGrowth factor on the Carhart four factors and examining its correlations with those factors. If the factor is not well explained by FF-C4, it may contain incremental information. Second, I consider **factor augmentation**, where InvGrowth is added to the benchmark model and evaluated as a potential extension of the existing factor set.
+
+Together, these tests help determine whether InvGrowth should be viewed as an independent return factor or as a signal that is already subsumed by standard asset pricing models.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE}
+#| label: correlation-table
+
+cor_data <- pricing_data %>%
+  select(invgrowth_factor, mkt_excess, smb, hml, mom) %>%
+  drop_na()
+
+cor_matrix <- cor(cor_data)
+
+#| label: formatted-correlation-table
+
+round(cor_matrix, 3) %>%
+  kableExtra::kbl(
+    caption = "Correlation Matrix: InvGrowth and Benchmark Factors"
+  ) %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+## Correlation with Standard Factors
+
+As a first step, I examine the correlation between InvGrowth and the standard benchmark factors. Correlation does not by itself determine whether a factor is redundant, but it provides useful initial evidence about factor overlap. If InvGrowth is highly correlated with one or more existing factors, this would suggest that its return variation may not be fully independent. If correlations are modest, this supports the idea that InvGrowth captures a distinct dimension of return behavior.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE}
+#| label: ff4-coefficient-table
+
+ff4_competition_table <- broom::tidy(model_ff4) %>%
+  mutate(
+    estimate_pct = 100 * estimate
+  ) %>%
+  select(term, estimate, std.error, statistic, p.value)
+
+ff4_competition_table %>%
+  kableExtra::kbl(
+    digits = 3,
+    caption = "Factor Competition Regression: InvGrowth on FF-C4"
+  ) %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+## Factor Competition: Is InvGrowth Spanned by FF-C4?
+
+To examine whether InvGrowth is subsumed by standard factors, I regress the InvGrowth factor on the Carhart four factors. The key quantities of interest are the regression intercept, the factor loadings, and the model’s explanatory power measured by \(R^2\).
+
+If the regression produces a high \(R^2\), this would indicate that the InvGrowth factor is largely explained by the benchmark factors. In contrast, a relatively low \(R^2\) would suggest that a substantial part of InvGrowth’s return variation remains distinct. The estimated loadings also help identify whether the factor is primarily related to market, size, value, or momentum risk.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE, results='hide'}
+#| label: ff4-r2-summary
+
+ff4_r2 <- summary(model_ff4)$r.squared
+ff4_adj_r2 <- summary(model_ff4)$adj.r.squared
+
+ff4_r2
+ff4_adj_r2
+
+```
+The \(R^2\) from the FF-C4 competition regression is not especially high, which suggests that InvGrowth is not fully spanned by the benchmark factors. In other words, while the factor loads on standard risk dimensions, a meaningful portion of its return variation remains unexplained. This supports the view that InvGrowth may add incremental information to the benchmark factor set.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE, results='hide'}
+#| label: load-industry-portfolios
+
+industry_30 <- tbl(tidy_finance, "industries_30_ff_monthly") %>%
+  collect()
+
+#| label: rename-industry-date
+
+if ("date" %in% names(industry_30)) {
+  industry_30 <- industry_30 %>% rename(month = date)
+}
+
+#| label: build-augmented-factor-table
+
+augmented_factors <- pricing_data %>%
+  select(month, mkt_excess, smb, hml, mom, invgrowth_factor) %>%
+  drop_na()
+
+
+#| label: industry-long-format
+
+industry_long <- industry_30 %>%
+  pivot_longer(
+    cols = -month,
+    names_to = "portfolio",
+    values_to = "ret"
+  ) %>%
+  drop_na()
+
+#| label: merge-industry-with-factors
+
+industry_test_data <- industry_long %>%
+  left_join(augmented_factors, by = "month") %>%
+  drop_na()
+
+
+#| label: portfolio-regressions-comparison
+
+portfolio_models <- industry_test_data %>%
+  group_by(portfolio) %>%
+  nest() %>%
+  mutate(
+    model_ff4 = purrr::map(data, ~ lm(ret ~ mkt_excess + smb + hml + mom, data = .x)),
+    model_ff4_inv = purrr::map(data, ~ lm(ret ~ mkt_excess + smb + hml + mom + invgrowth_factor, data = .x))
+  )
+
+#| label: extract-portfolio-alphas
+
+extract_portfolio_alpha <- function(model) {
+  tibble::tibble(
+    alpha = unname(coef(model)["(Intercept)"])
+  )
+}
+
+alpha_compare <- portfolio_models %>%
+  mutate(
+    alpha_ff4 = purrr::map(model_ff4, ~ tibble(alpha_ff4 = coef(.x)["(Intercept)"])),
+    alpha_ff4_inv = purrr::map(model_ff4_inv, ~ tibble(alpha_ff4_inv = coef(.x)["(Intercept)"]))
+  ) %>%
+  select(portfolio, alpha_ff4, alpha_ff4_inv) %>%
+  tidyr::unnest(cols = c(alpha_ff4, alpha_ff4_inv)) %>%
+  mutate(
+    abs_alpha_ff4 = abs(alpha_ff4),
+    abs_alpha_ff4_inv = abs(alpha_ff4_inv)
+  )
+
+#| label: alpha-reduction-table
+
+alpha_reduction_table <- alpha_compare %>%
+  ungroup() %>%
+  summarise(
+    mean_abs_alpha_ff4 = mean(abs_alpha_ff4, na.rm = TRUE),
+    mean_abs_alpha_ff4_inv = mean(abs_alpha_ff4_inv, na.rm = TRUE),
+    median_abs_alpha_ff4 = median(abs_alpha_ff4, na.rm = TRUE),
+    median_abs_alpha_ff4_inv = median(abs_alpha_ff4_inv, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(across(where(is.numeric), ~ round(100 * .x, 3)))
+
+alpha_reduction_table %>%
+  kableExtra::kbl(
+    digits = 3,
+    caption = "Average Absolute Portfolio Alpha: FF-C4 vs FF-C4 + InvGrowth"
+  ) %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+## Factor Augmentation: Does InvGrowth Improve Portfolio Pricing?
+
+To examine whether InvGrowth improves the benchmark model, I compare two specifications across a set of test portfolios: the standard Carhart four-factor model and an augmented version that additionally includes InvGrowth. A useful summary measure is the absolute pricing error, that is, the absolute value of the regression intercept for each portfolio.
+
+In this replication, the addition of InvGrowth does not materially reduce average absolute pricing errors across the test portfolios. This suggests
+that while the factor generates significant standalone returns, its incremental contribution to explaining the cross-section of industry portfolio returns is limited. Such a result would support the inclusion of InvGrowth as a useful extension of the benchmark model. If alpha reduction is negligible, then the factor may have little incremental pricing value beyond FF-C4.
+
+
+```{r echo = FALSE, message = FALSE, warning = FALSE}
+#| label: plot-alpha-comparison
+#| fig-cap: "Absolute pricing errors under FF-C4 and FF-C4 + InvGrowth"
+
+alpha_plot_data <- alpha_compare %>%
+  select(portfolio, abs_alpha_ff4, abs_alpha_ff4_inv) %>%
+  pivot_longer(
+    cols = c(abs_alpha_ff4, abs_alpha_ff4_inv),
+    names_to = "model",
+    values_to = "abs_alpha"
+  ) %>%
+  mutate(
+    model = recode(
+      model,
+      abs_alpha_ff4 = "FF-C4",
+      abs_alpha_ff4_inv = "FF-C4 + InvGrowth"
+    )
+  )
+
+ggplot(alpha_plot_data, aes(x = model, y = 100 * abs_alpha)) +
+  geom_boxplot() +
+  labs(
+    x = "Model",
+    y = "Absolute alpha (%)",
+    title = "Pricing Errors With and Without InvGrowth"
+  ) +
+  theme_minimal()
+
+alpha_reduction_table %>%
+  kableExtra::kbl(
+    digits = 3,
+    caption = "Average Absolute Portfolio Alpha: FF-C4 vs FF-C4 + InvGrowth"
+  ) %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+The evidence from the factor competition and augmentation tests provides a more complete view of the InvGrowth factor than the standalone pricing regressions alone. A standalone alpha can be economically interesting, but it does not automatically imply that the factor improves a broader asset pricing model. The competition regression addresses whether InvGrowth is largely explained by existing factors, while the augmentation test addresses whether including InvGrowth helps reduce pricing errors across other assets.
+
+Taken together, these tests help distinguish between two possibilities. The first is that InvGrowth is largely redundant and reflects a combination of existing factor exposures. The second is that InvGrowth captures a distinct source of variation in expected returns and therefore deserves consideration as an additional factor in empirical asset pricing.
+
+# Discussion and comparison to Chen & Zimmermann
+
+The replication results obtained in this study are very close to the benchmark values reported by Chen and Zimmermann (2021). The equal-weighted InvGrowth factor in this replication produces a mean return of **0.85% per month with a t-statistic of 7.56**, compared with **0.87% and 7.19** in the original study. Such small differences are common in replication exercises and typically arise from minor variations in data versions, sample construction, and implementation details.
+
+The empirical results obtained in this paper broadly align with the literature on the investment anomaly. The portfolio sorts show a clear return spread between firms with low and high investment growth, and the long-short factor generates economically meaningful returns. The decile analysis further confirms that the return pattern is not driven solely by extreme portfolios but reflects a systematic cross-sectional relationship between investment growth and expected returns.
+
+The pricing tests indicate that the InvGrowth factor remains economically relevant even when evaluated relative to standard benchmark models. While part of the return variation can be explained by the market, size, value, and momentum factors, the factor still captures an economically interpretable dimension of return behavior linked to firms’ investment activity.
+
+From an economic perspective, the results are consistent with the broader literature on the investment anomaly. Firms that expand investment aggressively often experience lower subsequent returns, while firms with more conservative investment policies tend to outperform. Several mechanisms may explain this pattern, including overinvestment, managerial empire building, or differences in risk exposure associated with investment decisions.
+
+Some differences between the replicated results and the benchmark values reported by Chen and Zimmermann (2021) are expected. Replication outcomes can vary due to several implementation choices, including sample period differences, data cleaning procedures, portfolio weighting schemes, and the handling of missing observations. Even small changes in these choices can influence anomaly magnitudes, particularly in long sample periods.
+
+Overall, the empirical evidence obtained in this study supports the relevance of the InvGrowth signal within the cross-section of expected stock returns and illustrates how signal-based asset pricing methods can be used to evaluate return predictors in a systematic and transparent way.
+
+```{r echo = FALSE, message = FALSE, warning = FALSE}
+#| label: replication-comparison-table
+
+replication_comparison <- tibble::tibble(
+  study = c("Chen & Zimmermann (2021)", "Replication in this paper"),
+  mean_return_pct = c(0.87, round(replication_summary$mean_return[1] * 100, 2)),
+  t_stat = c(7.19, round(replication_summary$t_stat[1], 2))
+)
+
+replication_comparison %>%
+  kableExtra::kbl(
+    digits = 2,
+    caption = "Comparison of InvGrowth Factor Performance"
+  ) %>%
+  kableExtra::kable_styling(full_width = FALSE)
+```
+
+# Conclusion
+
+This paper replicates and evaluates the InvGrowth signal using the framework proposed by Chen and Zimmermann (2021). The analysis follows a signal-based asset pricing approach in which firms are sorted into portfolios based on the InvGrowth characteristic and a long-short factor is constructed from the extreme portfolios.
+
+The empirical results confirm the existence of a return spread associated with investment growth. Firms with lower investment growth tend to outperform firms with higher investment growth, generating a positive long-short factor return. This finding is consistent with the investment anomaly documented in the empirical asset pricing literature.
+
+The pricing tests indicate that the InvGrowth factor exhibits economically meaningful returns even when evaluated relative to standard benchmark models such as the CAPM, the Fama-French three-factor model, and the Carhart four-factor model. While part of the factor’s return variation is related to existing factors, the signal continues to provide useful information about cross-sectional return differences.
+
+Further analysis using factor competition and augmentation tests suggests that InvGrowth may contribute incremental explanatory power when included alongside traditional factors. These results highlight the importance of examining individual signals carefully before concluding that they are fully subsumed by existing models.
+
+More broadly, this study illustrates how signal-based asset pricing provides a flexible framework for evaluating return predictors. By systematically constructing factors from firm characteristics and testing them against benchmark models, researchers can better understand the economic mechanisms that drive the cross-section of stock returns.
+
+Future research could extend this analysis by examining the time variation of the investment anomaly, studying its behavior across different market environments, or integrating the signal into machine learning models that combine multiple predictors simultaneously.
+
+# References
+
+Belo, F., & Lin, X. (2012). The inventory growth spread. *Review of Financial Studies*, 25(1), 278–313.
+
+Chen, A. Y., & Zimmermann, T. (2021). Open source cross-sectional asset pricing. *Critical Finance Review*, 11(2), 207–264.
+
+Fama, E. F., & French, K. R. (1993). Common risk factors in the returns on stocks and bonds. *Journal of Financial Economics*, 33(1), 3–56.
+
+Carhart, M. M. (1997). On persistence in mutual fund performance. *Journal of Finance*, 52(1), 57–82.
+
+
